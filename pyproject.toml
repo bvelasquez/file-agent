@@ -1,0 +1,30 @@
+[project]
+name = "file-agent"
+version = "0.1.0"
+description = "AI-powered file organization agent using Agno and Groq API"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "agno>=2.0.0",
+    "groq>=0.4.0",
+    "pyyaml>=6.0",
+    "python-magic>=0.4.27",
+    "tinytag>=1.8.0",
+    "click>=8.1.0",
+    "markdown>=3.5.0",
+    "rich>=13.0.0",
+]
+
+[project.scripts]
+file-agent = "file_agent.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+dev-dependencies = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+]
+

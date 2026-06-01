@@ -1,10 +1,36 @@
 """Utility functions for file operations, hashing, and ignore rule checking."""
 
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Set
+
+# Optional Google Drive API support
+try:
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from google.auth.transport.requests import Request
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+    GOOGLE_DRIVE_AVAILABLE = True
+except ImportError:
+    GOOGLE_DRIVE_AVAILABLE = False
+
+# Optional PDF support
+try:
+    from pypdf import PdfReader
+    PYPDF_AVAILABLE = True
+except ImportError:
+    PYPDF_AVAILABLE = False
+
+# Optional Word document support
+try:
+    from docx import Document
+    PYTHON_DOCX_AVAILABLE = True
+except ImportError:
+    PYTHON_DOCX_AVAILABLE = False
 
 
 def calculate_md5(file_path: str, chunk_size: int = 4096) -> str:
@@ -246,4 +272,349 @@ def get_cache_path(folder_path: str) -> str:
     cache_filename = f".file_agent_cache_{sanitized_name}.db"
     
     return str(parent_folder / cache_filename)
+
+
+def parse_google_drive_file(file_path: str) -> Optional[Dict]:
+    """
+    Parse a Google Drive file reference (.gdoc, .gsheet, .gslides) to extract metadata.
+    
+    These files are JSON files containing a reference to the actual Google document.
+    
+    Args:
+        file_path: Path to the Google Drive file reference
+    
+    Returns:
+        Dictionary with doc_id, email, and file_type, or None if not a valid Google Drive file
+    """
+    path_obj = Path(file_path)
+    extension = path_obj.suffix.lower()
+    
+    # Check if it's a Google Drive file type
+    google_file_types = {'.gdoc': 'document', '.gsheet': 'spreadsheet', '.gslides': 'presentation'}
+    if extension not in google_file_types:
+        return None
+    
+    try:
+        with open(file_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        
+        doc_id = data.get('doc_id')
+        if not doc_id:
+            return None
+        
+        return {
+            'doc_id': doc_id,
+            'email': data.get('email', ''),
+            'resource_key': data.get('resource_key', ''),
+            'file_type': google_file_types[extension],
+            'extension': extension,
+        }
+    except (json.JSONDecodeError, IOError, OSError) as e:
+        return None
+
+
+def get_google_drive_content(doc_id: str, file_type: str, credentials_path: Optional[str] = None) -> Optional[str]:
+    """
+    Fetch content from a Google Drive document using the Google Drive API.
+    
+    Requires Google Drive API credentials. Set up credentials by:
+    1. Enable Google Drive API in Google Cloud Console
+    2. Create OAuth 2.0 credentials
+    3. Save credentials.json to the project directory or specify path
+    
+    Args:
+        doc_id: Google Drive document ID
+        file_type: Type of document ('document', 'spreadsheet', 'presentation')
+        credentials_path: Optional path to credentials.json file
+    
+    Returns:
+        Document content as text, or None if unavailable
+    """
+    if not GOOGLE_DRIVE_AVAILABLE:
+        return None
+    
+    try:
+        # Try to load credentials
+        creds = None
+        token_path = Path.home() / '.file_agent_google_token.json'
+        
+        # Load existing token if available
+        if token_path.exists():
+            try:
+                with open(token_path, 'r') as token:
+                    creds_data = json.load(token)
+                    creds = Credentials.from_authorized_user_info(creds_data)
+            except Exception:
+                pass
+        
+        # If no valid credentials, try to get new ones
+        if not creds or not creds.valid:
+            if creds and creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+            else:
+                # Need to authenticate
+                if not credentials_path:
+                    # Try default locations
+                    default_paths = [
+                        Path.cwd() / 'credentials.json',
+                        Path.home() / '.file_agent_credentials.json',
+                    ]
+                    for path in default_paths:
+                        if path.exists():
+                            credentials_path = str(path)
+                            break
+                
+                if not credentials_path or not Path(credentials_path).exists():
+                    return None  # No credentials available
+                
+                flow = InstalledAppFlow.from_client_secrets_file(
+                    credentials_path,
+                    ['https://www.googleapis.com/auth/drive.readonly']
+                )
+                creds = flow.run_local_server(port=0)
+            
+            # Save token for future use
+            with open(token_path, 'w') as token:
+                token.write(creds.to_json())
+        
+        # Build service
+        service = build('drive', 'v3', credentials=creds)
+        
+        # Export document as plain text
+        if file_type == 'document':
+            # Export Google Doc as plain text
+            request = service.files().export_media(fileId=doc_id, mimeType='text/plain')
+        elif file_type == 'spreadsheet':
+            # Export Google Sheet as CSV
+            request = service.files().export_media(fileId=doc_id, mimeType='text/csv')
+        elif file_type == 'presentation':
+            # Export Google Slides as plain text (notes)
+            request = service.files().export_media(fileId=doc_id, mimeType='text/plain')
+        else:
+            return None
+        
+        # Download content
+        from io import BytesIO
+        content = BytesIO()
+        downloader = request
+        done = False
+        while done is False:
+            status, done = downloader.next_chunk()
+        
+        # Get file metadata for title
+        file_metadata = service.files().get(fileId=doc_id, fields='name').execute()
+        title = file_metadata.get('name', '')
+        
+        # Read content
+        content.seek(0)
+        text_content = content.read().decode('utf-8', errors='ignore')
+        
+        # Combine title and content for better context
+        if title:
+            return f"Title: {title}\n\nContent:\n{text_content[:5000]}"  # Limit to first 5000 chars
+        return text_content[:5000]
+        
+    except HttpError as e:
+        # Handle API errors gracefully
+        if e.resp.status == 404:
+            return None  # Document not found or no access
+        return None
+    except Exception:
+        # Any other error - return None (API not configured, network error, etc.)
+        return None
+
+
+def extract_google_drive_metadata(file_path: str, use_api: bool = False, credentials_path: Optional[str] = None) -> Optional[Dict]:
+    """
+    Extract metadata and optionally content from a Google Drive file.
+    
+    Args:
+        file_path: Path to the Google Drive file reference
+        use_api: If True, attempt to fetch content via Google Drive API
+        credentials_path: Optional path to Google Drive API credentials.json
+    
+    Returns:
+        Dictionary with metadata and optionally content, or None if not a Google Drive file
+    """
+    gdrive_info = parse_google_drive_file(file_path)
+    if not gdrive_info:
+        return None
+    
+    result = {
+        'is_google_drive_file': True,
+        'doc_id': gdrive_info['doc_id'],
+        'file_type': gdrive_info['file_type'],
+        'email': gdrive_info.get('email', ''),
+    }
+    
+    # Optionally fetch content via API
+    if use_api:
+        content = get_google_drive_content(
+            gdrive_info['doc_id'],
+            gdrive_info['file_type'],
+            credentials_path
+        )
+        if content:
+            result['content'] = content
+            result['has_content'] = True
+        else:
+            result['has_content'] = False
+    else:
+        result['has_content'] = False
+    
+    return result
+
+
+def extract_text_file_content(file_path: str, max_chars: int = 5000) -> Optional[str]:
+    """
+    Extract text content from a plain text file.
+    
+    Args:
+        file_path: Path to the text file
+        max_chars: Maximum number of characters to extract (default: 5000)
+    
+    Returns:
+        Text content as string, or None if extraction fails
+    """
+    try:
+        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read(max_chars)
+            return content.strip() if content else None
+    except (IOError, OSError, UnicodeDecodeError):
+        # Try with different encodings
+        encodings = ['latin-1', 'cp1252', 'iso-8859-1']
+        for encoding in encodings:
+            try:
+                with open(file_path, 'r', encoding=encoding, errors='ignore') as f:
+                    content = f.read(max_chars)
+                    return content.strip() if content else None
+            except (IOError, OSError):
+                continue
+        return None
+
+
+def extract_pdf_content(file_path: str, max_chars: int = 5000) -> Optional[str]:
+    """
+    Extract text content from a PDF file.
+    
+    Args:
+        file_path: Path to the PDF file
+        max_chars: Maximum number of characters to extract (default: 5000)
+    
+    Returns:
+        Text content as string, or None if extraction fails
+    """
+    if not PYPDF_AVAILABLE:
+        return None
+    
+    try:
+        reader = PdfReader(file_path)
+        text_parts = []
+        total_chars = 0
+        
+        for page in reader.pages:
+            if total_chars >= max_chars:
+                break
+            page_text = page.extract_text()
+            if page_text:
+                remaining = max_chars - total_chars
+                text_parts.append(page_text[:remaining])
+                total_chars += len(page_text)
+        
+        content = '\n'.join(text_parts)
+        return content.strip() if content else None
+    except Exception:
+        return None
+
+
+def extract_docx_content(file_path: str, max_chars: int = 5000) -> Optional[str]:
+    """
+    Extract text content from a Word document (.docx).
+    
+    Args:
+        file_path: Path to the .docx file
+        max_chars: Maximum number of characters to extract (default: 5000)
+    
+    Returns:
+        Text content as string, or None if extraction fails
+    """
+    if not PYTHON_DOCX_AVAILABLE:
+        return None
+    
+    try:
+        doc = Document(file_path)
+        text_parts = []
+        total_chars = 0
+        
+        # Extract text from paragraphs
+        for paragraph in doc.paragraphs:
+            if total_chars >= max_chars:
+                break
+            para_text = paragraph.text.strip()
+            if para_text:
+                remaining = max_chars - total_chars
+                text_parts.append(para_text[:remaining])
+                total_chars += len(para_text)
+        
+        # Extract text from tables
+        for table in doc.tables:
+            if total_chars >= max_chars:
+                break
+            for row in table.rows:
+                if total_chars >= max_chars:
+                    break
+                for cell in row.cells:
+                    if total_chars >= max_chars:
+                        break
+                    cell_text = cell.text.strip()
+                    if cell_text:
+                        remaining = max_chars - total_chars
+                        text_parts.append(cell_text[:remaining])
+                        total_chars += len(cell_text)
+        
+        content = '\n'.join(text_parts)
+        return content.strip() if content else None
+    except Exception:
+        return None
+
+
+def extract_document_content(file_path: str, mime_type: Optional[str] = None, max_chars: int = 5000) -> Optional[str]:
+    """
+    Extract text content from a document file based on its type.
+    
+    Supports:
+    - Plain text files (.txt, .md, .log, .csv, etc.)
+    - PDF files (.pdf)
+    - Word documents (.docx)
+    
+    Args:
+        file_path: Path to the document file
+        mime_type: Optional MIME type of the file
+        max_chars: Maximum number of characters to extract (default: 5000)
+    
+    Returns:
+        Text content as string, or None if extraction fails or file type not supported
+    """
+    path_obj = Path(file_path)
+    extension = path_obj.suffix.lower()
+    
+    # Determine file type from extension or MIME type
+    if mime_type:
+        if mime_type == 'application/pdf':
+            return extract_pdf_content(file_path, max_chars)
+        elif mime_type in ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/msword']:
+            if extension == '.docx':
+                return extract_docx_content(file_path, max_chars)
+        elif mime_type.startswith('text/'):
+            return extract_text_file_content(file_path, max_chars)
+    
+    # Fallback to extension-based detection
+    if extension == '.pdf':
+        return extract_pdf_content(file_path, max_chars)
+    elif extension == '.docx':
+        return extract_docx_content(file_path, max_chars)
+    elif extension in ['.txt', '.md', '.markdown', '.log', '.csv', '.json', '.xml', '.html', '.htm', '.css', '.js', '.py', '.java', '.cpp', '.c', '.h', '.sh', '.bat', '.ps1', '.yaml', '.yml', '.ini', '.conf', '.cfg']:
+        return extract_text_file_content(file_path, max_chars)
+    
+    return None
 

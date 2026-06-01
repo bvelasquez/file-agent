@@ -22,7 +22,7 @@ import logging
 
 from .database import FileMetadataCache
 from .group_detector import GroupDetector
-from .utils import calculate_md5, is_ignored
+from .utils import calculate_md5, is_ignored, extract_google_drive_metadata, extract_document_content
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +192,40 @@ class FileScanner:
                     logger.debug(f"Could not extract media metadata for {file_path}: {e}")
                     # Metadata will be None, which is acceptable
             
+            # Check if this is a Google Drive file (.gdoc, .gsheet, .gslides)
+            # Extract metadata and optionally content for better naming
+            google_drive_metadata = None
+            try:
+                # Try to extract Google Drive metadata (doesn't require API)
+                google_drive_metadata = extract_google_drive_metadata(file_path, use_api=False)
+                
+                # If it's a Google Drive file, optionally try to get content via API
+                # This requires Google Drive API credentials to be set up
+                if google_drive_metadata:
+                    # Check if API should be used (could be a setting in the future)
+                    # For now, we'll try to get content but fail gracefully if API not configured
+                    try:
+                        gdrive_with_content = extract_google_drive_metadata(file_path, use_api=True)
+                        if gdrive_with_content and gdrive_with_content.get('has_content'):
+                            google_drive_metadata = gdrive_with_content
+                            logger.debug(f"Fetched Google Drive content for {file_path}")
+                    except Exception as e:
+                        logger.debug(f"Could not fetch Google Drive content (API may not be configured): {e}")
+                        # Continue without content - doc_id is still useful
+            except Exception as e:
+                logger.debug(f"Could not parse Google Drive file {file_path}: {e}")
+            
+            # Extract document content for text files, PDFs, and Word documents
+            # This helps the LLM suggest better filenames based on content
+            document_content = None
+            if not google_drive_metadata:  # Don't extract if it's a Google Drive file (handled separately)
+                try:
+                    document_content = extract_document_content(file_path, mime_type, max_chars=5000)
+                    if document_content:
+                        logger.debug(f"Extracted {len(document_content)} characters from {file_path}")
+                except Exception as e:
+                    logger.debug(f"Could not extract document content for {file_path}: {e}")
+            
             file_info = {
                 'file_path': str(path_obj.resolve()),
                 'name': name,
@@ -203,6 +237,23 @@ class FileScanner:
                 'modified_at': modified_at,
                 'metadata_json': metadata_json,
             }
+            
+            # Add Google Drive metadata if available
+            if google_drive_metadata:
+                file_info['google_drive'] = google_drive_metadata
+                # If content is available, add it to metadata_json for LLM to use
+                if google_drive_metadata.get('has_content') and google_drive_metadata.get('content'):
+                    if metadata_json is None:
+                        metadata_json = {}
+                    metadata_json['google_drive_content'] = google_drive_metadata['content']
+                    file_info['metadata_json'] = metadata_json
+            
+            # Add document content to metadata if available
+            if document_content:
+                if metadata_json is None:
+                    metadata_json = {}
+                metadata_json['document_content'] = document_content
+                file_info['metadata_json'] = metadata_json
             
             # Store in cache
             self.cache.upsert_file(**file_info)

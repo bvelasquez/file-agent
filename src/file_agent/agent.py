@@ -156,6 +156,11 @@ class FileOrganizerAgent:
                 if file_info.get("metadata_json"):
                     summary["metadata"] = file_info["metadata_json"]
                 
+                # Add Google Drive information if available
+                if file_info.get("google_drive"):
+                    summary["google_drive"] = file_info["google_drive"]
+                    # Note: content is also in metadata_json for easy access
+                
                 # Add grouping information if available
                 if file_info.get("folder_group"):
                     summary["folder_group"] = file_info["folder_group"]
@@ -176,9 +181,14 @@ Your task:
 4. Create a folder structure that makes sense
 5. **CRITICAL: Preserve file groupings** - If a file has "folder_group" or "keep_with_folder" set to true, it means files in that folder belong together (installer packages, extracted archives, project folders, application bundles). These files MUST stay together - either keep them in their original folder structure or move the entire folder as a unit. DO NOT separate files that belong to the same installer, archive, project, or application bundle.
 
+SPECIAL HANDLING:
+- **Google Drive files** (.gdoc, .gsheet, .gslides): If a file has "google_drive" metadata with "content", use that content to suggest a better filename based on the document's actual title and content. The content field contains the document title and text content to help you create descriptive filenames.
+- **Document files** (PDFs, Word docs, text files): If a file has "metadata" with "document_content", use that content to suggest a better filename. Read the first few lines or paragraphs to understand what the document is about, then create a descriptive filename based on the content. For example, if a PDF contains a resume, name it "Resume_JohnDoe.pdf" or if a text file contains meeting notes, name it "MeetingNotes_2024-01-15.txt".
+- **Files with metadata**: Use any available metadata (title, artist, album for media files; content for Google Drive files and documents) to suggest better filenames.
+
 For each file, provide:
 - category: The category name (e.g., "Documents", "Images", "Videos", "Receipts", "Applications", "Archives", "Projects")
-- suggested_name: A better, descriptive filename (only if safe to rename - don't rename files in grouped folders unless the whole group is renamed)
+- suggested_name: A better, descriptive filename (only if safe to rename - don't rename files in grouped folders unless the whole group is renamed). For Google Drive files and document files (PDFs, Word docs, text files), use the document content to create a meaningful filename. Read the content to understand what the file is about, then suggest a descriptive name. For example: "Resume_JohnDoe.pdf", "MeetingNotes_2024-01-15.txt", "ProjectProposal_Q1.pdf", etc.
 - folder: The subfolder name where it should be moved. For grouped files, use the same folder for all files in the group, or use "keep_in_place" to leave them where they are.
 - keep_together: Set to true if this file is part of a group that must stay together
 
@@ -211,7 +221,9 @@ IMPORTANT: You must respond with valid JSON only. Do not include any markdown fo
 
 Focus on:
 - Logical categorization based on file type and content
-- Descriptive, clean filenames
+- Descriptive, clean filenames based on actual document content when available
+- Use document content to understand what the file is about and name it accordingly
+- For documents with content, read the first part to understand the topic/subject and create a meaningful filename
 - Efficient folder structure
 - Proper duplicate handling
 """
